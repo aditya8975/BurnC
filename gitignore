@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Environment & secrets (NEVER commit TOR_HS_TAR_B64 or .onion keys)
+.env
+.env.*
+hs_ed25519_*
+hostname
+tor-hs/
+tmp/
+
+# Logs & runtime
+*.log
+npm-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Cloudflare Wrangler local cache
+.wrangler/

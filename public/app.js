@@ -1,241 +1,221 @@
-import {
-  createSession,
-  createBeaconIdentity,
-  sealKnock,
-  deriveRendezvous,
-  generateDeadDropCode,
-  randHex,
-  FRAME_BYTES
-} from "./crypto.js";
+import { createSession, createBeaconIdentity, sealKnock, randHex } from "./crypto.js";
 
 const $ = id => document.getElementById(id);
 
-// --- Runtime State (RAM only, zero localStorage/sessionStorage/cookies) ---
 let ws = null;
 let session = null;
 let beacon = null;
 let pendingKnock = null;
-let currentRoomId = null;
-let mineConfirmed = false;
-let theirsConfirmed = false;
-let chatLive = false;
+let roomId = null;
+let mineOk = false;
+let theirsOk = false;
+let live = false;
+let ttlMode = "auto";
 let queue = Promise.resolve();
-let chaffTimer = null;
 let pingTimer = null;
-let chaffSent = 0;
-let realMsgSinceRekey = 0;
-const pendingBurnQueue = []; // Received messages waiting for tab focus before 2-5s timer starts
+let wmTimer = null;
+let realSent = 0;
+let peers = 0;
+let baseRtt = null;
+const unreadQueue = [];
+const MAX_HOLD_MS = 20_000;
 
-// --- Telemetry & Live System Inspector ---
 const isOnion = location.hostname.endsWith(".onion");
 const wsUrl = location.origin.replace(/^http/, "ws") + "/ws";
+$("sNet").textContent = isOnion ? "Tor .onion (IP hidden)" : `${location.host} (Relayed)`;
 
-$("tEndpoint").textContent = wsUrl;
-$("transportBadge").textContent = isOnion ? "TOR .ONION" : location.protocol === "https:" ? "WSS TLS" : "LOCAL WS";
-if (isOnion) {
-  $("transportBadge").classList.add("tor");
-  $("tPrivacy").textContent = "Tor Onion • IP Hidden";
-} else {
-  $("tPrivacy").textContent = "Relayed • No WebRTC (Use Tor for IP anonymity)";
-}
-
-function sysLog(tag, text) {
-  const ul = $("sysFeed");
+function log(text) {
   const li = document.createElement("li");
-  const ts = new Date().toTimeString().slice(0, 8);
-  const badge = document.createElement("span");
-  badge.className = `tag ${tag}`;
-  badge.textContent = tag;
-  li.append(document.createTextNode(`${ts} `), badge, document.createTextNode(text));
-  ul.append(li);
-  while (ul.children.length > 80) ul.firstChild.remove();
-  ul.scrollTop = ul.scrollHeight;
+  li.textContent = `${new Date().toTimeString().slice(0, 8)} · ${text}`;
+  $("sLog").append(li);
+  while ($("sLog").children.length > 40) $("sLog").firstChild.remove();
+  $("sLog").scrollTop = $("sLog").scrollHeight;
 }
 
-function setStatus(msg, dotClass = "") {
-  $("status").textContent = msg;
-  $("netDot").className = "dot" + (dotClass ? ` ${dotClass}` : "");
+function setSafety(level, label) {
+  const pill = $("safetyPill");
+  pill.className = `safety-pill ${level}`;
+  $("safetyLabel").textContent = label;
+  $("sPeers").textContent = `${peers} / 2`;
+  if (session) $("sKeys").textContent = String(session.getStats().keysZeroed);
 }
 
-function setPipeline(stepNum) {
-  for (let i = 1; i <= 4; i++) {
-    const el = $(`step${i}`);
-    el.classList.remove("active", "done");
-    if (i < stepNum) el.classList.add("done");
-    else if (i === stepNum) el.classList.add("active");
-  }
+function showOnly(viewId) {
+  ["homeView", "knockView", "waitView", "verifyView"].forEach(id => {
+    $(id).hidden = id !== viewId;
+  });
 }
 
-function setLivePill(label, cls = "") {
-  const pill = $("liveStatePill");
-  pill.textContent = label;
-  pill.className = "pill" + (cls ? ` ${cls}` : "");
+function triggerDanger(reason) {
+  setSafety("danger", "⚠️ Interference");
+  $("dangerMsg").textContent = reason;
+  $("danger").hidden = false;
+  log(`DANGER: ${reason}`);
 }
 
-function syncCryptoTelemetry() {
-  if (!session) return;
-  const s = session.getStats();
-  $("tRatchet").textContent = `${s.sendN} / ${s.recvN}`;
-  $("tZeroed").textContent = `${s.keysZeroed} / ${s.rekeyCount}`;
+function showCurtain(title, msg, needBtn = false) {
+  if (!live && !session) return;
+  $("curtainTitle").textContent = title;
+  $("curtainMsg").textContent = msg;
+  $("resumeBtn").hidden = !needBtn;
+  $("curtain").hidden = false;
 }
 
-function resetBeaconUI(label = "Not active") {
+function computeTtl(text) {
+  if (ttlMode !== "auto") return Number(ttlMode) || 4000;
+  const words = text.trim().split(/\s+/).filter(Boolean).length;
+  return Math.min(45_000, Math.max(3000, Math.round((3000 + words * 250) / 500) * 500));
+}
+
+function resetCodeUI() {
   beacon = null;
   pendingKnock = null;
-  $("myKnockId").textContent = label;
-  $("openBeaconBtn").disabled = false;
-  $("copyKnockBtn").hidden = true;
-  $("closeBeaconBtn").hidden = true;
-  $("incomingKnockCard").hidden = true;
+  $("myCode").hidden = true;
+  $("copyBtn").hidden = true;
+  $("cancelCodeBtn").hidden = true;
+  $("codeHint").hidden = true;
+  $("createBtn").hidden = false;
+  $("createBtn").disabled = false;
 }
 
-function setComposerReady(on) {
-  $("text").disabled = !on;
-  $("send").disabled = !on;
-  $("rekeyBtn").hidden = !on;
-  chatLive = on;
-  if (on) {
-    setPipeline(4);
-    setLivePill("E2EE LIVE", "live");
-    scheduleChaff();
-  }
+function startWatermark() {
+  clearInterval(wmTimer);
+  $("watermark").hidden = false;
+  const draw = () => {
+    const t = `${(roomId || "BURN").slice(0, 6).toUpperCase()} · ${new Date().toTimeString().slice(0, 8)}`;
+    $("watermark").textContent = Array(10).fill(`${t}     ${t}`).join("\n");
+  };
+  draw();
+  wmTimer = setInterval(draw, 3000);
 }
 
-// --- WebSocket Connection Management ---
-function ensureSocket() {
+// --- WebSocket ---
+function connectWs() {
   if (ws && ws.readyState === WebSocket.OPEN) return Promise.resolve(ws);
-  if (ws) {
-    try { ws.close(); } catch {}
-  }
+  if (ws) { try { ws.close(); } catch {} }
   return new Promise((resolve, reject) => {
-    sysLog("NET", `Opening WebSocket to ${wsUrl} (zero cookies, no storage)`);
+    log(`Connecting to ${isOnion ? "Tor relay" : location.host}`);
     ws = new WebSocket(wsUrl);
     ws.onopen = () => {
-      setStatus("Connected to RAM-only relay.", "live");
-      setLivePill("CONNECTED", "live");
-      sysLog("NET", "Relay WebSocket open. Starting live RTT monitor.");
-      startPingLoop();
+      setSafety("safe", isOnion ? "Tor · Safe" : "Relay · Safe");
+      clearInterval(pingTimer);
+      const ping = () => ws?.readyState === WebSocket.OPEN && send({ type: "ping", t: performance.now() });
+      ping();
+      pingTimer = setInterval(ping, 4000);
       resolve(ws);
     };
     ws.onmessage = e => {
       queue = queue
-        .then(() => onRelayMessage(JSON.parse(e.data)))
-        .catch(err => {
-          sysLog("ALERT", `Crypto/protocol error: ${err?.message || "unknown"}`);
-          endSession("Security check failed. Keys wiped and line closed.");
+        .then(() => onMsg(JSON.parse(e.data)))
+        .catch(() => {
+          triggerDanger("Message integrity failed. Possible tampering or replay attack.");
+          teardown();
         });
     };
-    ws.onerror = () => {
-      sysLog("ALERT", "Relay WebSocket error.");
-      reject(new Error("WebSocket connection failed"));
-    };
+    ws.onerror = () => reject(new Error("ws-error"));
     ws.onclose = () => {
-      stopLoops();
-      if (session) endSession("Disconnected from relay. Ephemeral keys destroyed.");
-      else resetBeaconUI("Disconnected");
+      clearInterval(pingTimer);
+      clearInterval(wmTimer);
+      peers = 0;
+      if (session) {
+        teardown();
+        setSafety("warn", "Disconnected");
+      } else {
+        resetCodeUI();
+      }
     };
   });
 }
 
-function tx(obj) {
+function send(obj) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  ws.send(JSON.stringify(currentRoomId && !obj.type.startsWith("beacon-") && obj.type !== "ping"
-    ? { ...obj, roomId: currentRoomId }
-    : obj));
+  ws.send(JSON.stringify(
+    roomId && !obj.type.startsWith("beacon-") && obj.type !== "ping"
+      ? { ...obj, roomId }
+      : obj
+  ));
 }
 
-function startPingLoop() {
-  clearInterval(pingTimer);
-  const doPing = () => {
-    if (ws?.readyState === WebSocket.OPEN) tx({ type: "ping", t: performance.now() });
-  };
-  doPing();
-  pingTimer = setInterval(doPing, 5000);
-}
-
-function stopLoops() {
-  clearInterval(pingTimer);
-  clearTimeout(chaffTimer);
-  pingTimer = null;
-  chaffTimer = null;
-}
-
-// --- Cover Traffic (Chaff) Loop: Opt-in, 10-22s jitter (~1.5 MB/hr) ---
-function scheduleChaff() {
-  clearTimeout(chaffTimer);
-  if (!chatLive || !session || !$("chaffToggle").checked) return;
-  const delayMs = 10_000 + Math.floor(Math.random() * 12_000); // 10s - 22s jitter
-  chaffTimer = setTimeout(() => {
-    if (!chatLive || !session || !$("chaffToggle").checked) return;
-    queue = queue.then(async () => {
-      if (!chatLive || !session) return;
-      const { iv, ct } = await session.encrypt({ kind: "chaff", pad: randHex(8) });
-      tx({ type: "ciphertext", iv, ct });
-      chaffSent++;
-      $("tChaff").textContent = `${chaffSent} dummy frames`;
-      syncCryptoTelemetry();
-      sysLog("CHAFF", `Sent ${FRAME_BYTES}B dummy cover frame (masks typing/send timing)`);
-      scheduleChaff();
-    }).catch(() => {});
-  }, delayMs);
-}
-
-// --- Per-Message 2-5s Burn Timer UI (Displayed Directly BELOW Each Message) ---
-function appendEphemeralMessage(text, side, ttlMs, msgId) {
+// --- Messages + Burn Timer Below Bubble + Hold-to-Pause ---
+function addBubble(text, side, ttlMs, msgId) {
   const li = document.createElement("li");
-  li.className = `msg-item ${side}`;
+  li.className = `msg ${side}`;
   if (msgId !== undefined) li.dataset.n = String(msgId);
 
-  const bubble = document.createElement("div");
-  bubble.className = "bubble";
-  bubble.textContent = text;
+  const b = document.createElement("div");
+  b.className = "bubble";
+  b.textContent = text;
 
-  const timerWrap = document.createElement("div");
-  timerWrap.className = "msg-timer-wrap";
-
+  const wrap = document.createElement("div");
+  wrap.className = "t-wrap";
   const meta = document.createElement("div");
-  meta.className = "msg-timer-meta";
+  meta.className = "t-meta";
+  const st = document.createElement("span");
+  st.textContent = side === "me" ? "Sent" : "Hold to pause";
+  const cd = document.createElement("span");
+  cd.className = "t-cd";
+  cd.textContent = `🔥 ${(ttlMs / 1000).toFixed(1)}s`;
+  meta.append(st, cd);
 
-  const statusSpan = document.createElement("span");
-  statusSpan.className = "msg-state";
-  statusSpan.textContent = side === "me" ? "Sent • waiting for peer read" : `Reading • burns in ${(ttlMs / 1000).toFixed(1)}s`;
-
-  const cdSpan = document.createElement("span");
-  cdSpan.className = "countdown";
-  cdSpan.textContent = side === "me" ? `${(ttlMs / 1000).toFixed(1)}s` : `🔥 ${(ttlMs / 1000).toFixed(1)}s`;
-
-  meta.append(statusSpan, cdSpan);
-
-  const track = document.createElement("div");
-  track.className = "burn-track";
+  const bar = document.createElement("div");
+  bar.className = "t-bar";
   const fill = document.createElement("div");
-  fill.className = "burn-fill";
-  track.append(fill);
+  fill.className = "t-fill";
+  bar.append(fill);
 
-  timerWrap.append(meta, track);
-  li.append(bubble, timerWrap);
-  $("log").append(li);
+  wrap.append(meta, bar);
+  li.append(b, wrap);
+  $("chat").append(li);
   li.scrollIntoView({ behavior: "smooth", block: "end" });
 
-  const startCountdown = () => {
+  let remain = ttlMs;
+  let paused = false;
+  let heldMs = 0;
+  let last = 0;
+
+  const holdStart = e => {
+    if (li.dataset.burning !== "1" || heldMs >= MAX_HOLD_MS) return;
+    if (e.cancelable) e.preventDefault();
+    paused = true;
+    li.classList.add("paused");
+    cd.classList.add("paused");
+    st.textContent = "Paused";
+  };
+  const holdEnd = () => {
+    if (!paused) return;
+    paused = false;
+    li.classList.remove("paused");
+    cd.classList.remove("paused");
+    st.textContent = side === "me" ? "Read" : "Hold to pause";
+  };
+  b.addEventListener("pointerdown", holdStart);
+  b.addEventListener("pointerup", holdEnd);
+  b.addEventListener("pointercancel", holdEnd);
+  b.addEventListener("pointerleave", holdEnd);
+
+  const startBurn = () => {
     if (li.dataset.burning === "1") return;
     li.dataset.burning = "1";
-    const start = performance.now();
-    statusSpan.textContent = side === "me" ? "Peer read • key destroyed" : "Key wiped • burning";
+    last = performance.now();
+    st.textContent = side === "me" ? "Read" : "Hold to pause";
 
-    const tick = () => {
-      const elapsed = performance.now() - start;
-      const remain = Math.max(0, ttlMs - elapsed);
-      const pct = (remain / ttlMs) * 100;
-      fill.style.width = `${pct.toFixed(1)}%`;
-      cdSpan.textContent = `🔥 ${(remain / 1000).toFixed(1)}s`;
-      if (remain <= 1500) cdSpan.classList.add("urgent");
+    const tick = now => {
+      const dt = Math.max(0, now - last);
+      last = now;
+      if (paused) {
+        heldMs += dt;
+        if (heldMs >= MAX_HOLD_MS) holdEnd();
+      } else {
+        remain = Math.max(0, remain - dt);
+      }
+      fill.style.width = `${((remain / ttlMs) * 100).toFixed(1)}%`;
+      cd.textContent = paused ? `⏸ ${(remain / 1000).toFixed(1)}s` : `🔥 ${(remain / 1000).toFixed(1)}s`;
+      if (remain <= 1500 && !paused) cd.classList.add("urgent");
 
       if (remain <= 0) {
-        li.classList.add("burning-out");
-        bubble.textContent = "";
-        sysLog("BURN", `Message #${msgId ?? "?"} shredded from DOM after ${(ttlMs / 1000).toFixed(1)}s`);
-        setTimeout(() => li.remove(), 360);
+        li.classList.add("out");
+        b.textContent = "";
+        setTimeout(() => li.remove(), 320);
       } else {
         requestAnimationFrame(tick);
       }
@@ -245,449 +225,347 @@ function appendEphemeralMessage(text, side, ttlMs, msgId) {
 
   if (side === "them") {
     if (document.hasFocus() && !document.hidden) {
-      tx({ type: "burn", messageId: msgId });
-      startCountdown();
+      send({ type: "burn", messageId: msgId });
+      startBurn();
     } else {
-      statusSpan.textContent = "Focus window to read (timer paused)";
-      pendingBurnQueue.push({ msgId, startCountdown });
+      st.textContent = "Focus to read";
+      unreadQueue.push({ msgId, startBurn });
     }
   }
-
-  return { li, startCountdown };
+  return { li, startBurn };
 }
 
-function flushFocusedReads() {
-  while (pendingBurnQueue.length && document.hasFocus() && !document.hidden) {
-    const item = pendingBurnQueue.shift();
-    tx({ type: "burn", messageId: item.msgId });
-    item.startCountdown();
+function flushUnread() {
+  while (unreadQueue.length && document.hasFocus() && !document.hidden) {
+    const it = unreadQueue.shift();
+    send({ type: "burn", messageId: it.msgId });
+    it.startBurn();
   }
 }
 
-// --- Entering a Private Ephemeral Room ---
-async function enterPrivateRoom(roomId, secret, modeLabel) {
-  resetBeaconUI("Closed (in room)");
-  currentRoomId = roomId;
-  mineConfirmed = false;
-  theirsConfirmed = false;
-  $("setup").hidden = true;
-  $("incomingKnockCard").hidden = true;
-  $("waitingCard").hidden = false;
-  $("waitingText").textContent = "Waiting for peer to join encrypted room…";
-  $("waitingDetail").textContent = `Mode: ${modeLabel} • Blinded Room Hash: ${roomId.slice(0, 12)}…`;
-  $("tMode").textContent = modeLabel;
-  $("tRoom").textContent = `${roomId.slice(0, 12)}…`;
-
-  setPipeline(2);
-  setLivePill("PAIRING", "warn");
-  sysLog("CRYPTO", "Generating fresh ephemeral X25519 keypair in RAM");
+async function joinRoom(id, secret, waitTitle) {
+  resetCodeUI();
+  roomId = id;
+  mineOk = false;
+  theirsOk = false;
+  peers = 1;
+  showOnly("waitView");
+  $("waitTitle").textContent = waitTitle;
+  $("waitSub").textContent = "Exchanging encryption keys…";
   session = await createSession(secret);
-  syncCryptoTelemetry();
-
-  await ensureSocket();
-  sysLog("PAIR", `Joining PBKDF2-blinded room ${roomId.slice(0, 12)}… (relay never sees code/phrase)`);
-  tx({ type: "join", roomId });
+  await connectWs();
+  send({ type: "join", roomId });
+  log("Entered isolated private room");
 }
 
-// --- Relay Message Router ---
-async function onRelayMessage(m) {
+async function onMsg(m) {
   if (m.type === "pong") {
     const rtt = Math.max(1, Math.round(performance.now() - m.t));
-    $("tRtt").textContent = `${rtt} ms`;
+    $("sPing").textContent = `${rtt} ms`;
+    baseRtt = baseRtt === null ? rtt : Math.round(baseRtt * 0.8 + rtt * 0.2);
+    if (live && rtt > 2000 && rtt > baseRtt * 3) {
+      setSafety("warn", "Slow Network");
+      log(`Latency spike: ${rtt}ms`);
+    }
     return;
   }
 
-  // Public Beacon / Knock events
   if (m.type === "beacon-ready") {
-    const mins = Math.round((m.ttlMs || 240_000) / 60_000);
-    $("myKnockId").textContent = m.knockId;
-    $("copyKnockBtn").hidden = false;
-    $("closeBeaconBtn").hidden = false;
-    setStatus(`Public Knock ID ${m.knockId} is live for ${mins} minutes.`, "live");
-    setLivePill("BEACON LIVE", "live");
-    sysLog("PAIR", `Public Knock ID ${m.knockId} registered in relay RAM (${mins}m TTL, public key only)`);
+    $("myCode").textContent = m.knockId;
+    $("myCode").hidden = false;
+    $("copyBtn").hidden = false;
+    $("cancelCodeBtn").hidden = false;
+    $("codeHint").hidden = false;
+    $("createBtn").hidden = true;
+    log(`One-Time Code ${m.knockId} ready (4 min)`);
     return;
   }
 
-  if (m.type === "beacon-closed") {
-    resetBeaconUI("Closed");
-    setStatus("Public Knock ID closed. You can create a new one after cooldown.", "");
-    setLivePill("CONNECTED", "live");
-    sysLog("PAIR", `Public Knock ID ${m.knockId} closed and wiped from relay RAM.`);
-    return;
-  }
-
-  if (m.type === "beacon-expired") {
-    resetBeaconUI("Expired");
-    setStatus("Public Knock ID expired. Click Create to generate a new one.", "warn");
-    setLivePill("CONNECTED", "live");
-    sysLog("NET", `Public Knock ID ${m.knockId} expired and wiped from relay RAM.`);
+  if (m.type === "beacon-closed" || m.type === "beacon-expired") {
+    resetCodeUI();
+    log(m.type === "beacon-expired" ? "Code expired" : "Code closed");
     return;
   }
 
   if (m.type === "beacon-not-found") {
-    setStatus(`Knock ID ${m.knockId} not found or expired.`, "warn");
-    sysLog("ALERT", `Lookup failed: Knock ID ${m.knockId} not active on relay.`);
+    setSafety("warn", "Code Not Found");
+    setTimeout(() => setSafety("safe", isOnion ? "Tor · Safe" : "Relay · Safe"), 2500);
     return;
   }
 
   if (m.type === "beacon-found") {
-    sysLog("PAIR", `Found Knock ID ${m.knockId} public key. Sealing private room invite via X25519…`);
-    const privateRoomId = randHex(16);
-    const privateSecret = randHex(24);
-    const sealed = await sealKnock(m.pubKey, { roomId: privateRoomId, secret: privateSecret });
-    tx({
-      type: "beacon-knock",
-      knockId: m.knockId,
-      ephemPub: sealed.ephemPub,
-      iv: sealed.iv,
-      ct: sealed.ct
-    });
-    sysLog("CRYPTO", `Sent sealed knock envelope (fingerprint ${sealed.fingerprint}). Hopping to private room…`);
-    await enterPrivateRoom(privateRoomId, privateSecret, `Public Knock (${m.knockId})`);
-    $("waitingText").textContent = `Knock sent (${sealed.fingerprint}). Waiting for recipient to accept & hop…`;
+    const id = randHex(16);
+    const sec = randHex(24);
+    const sealed = await sealKnock(m.pubKey, { roomId: id, secret: sec });
+    send({ type: "beacon-knock", knockId: m.knockId, ephemPub: sealed.ephemPub, iv: sealed.iv, ct: sealed.ct });
+    await joinRoom(id, sec, "Waiting for acceptance…");
     return;
   }
 
   if (m.type === "incoming-knock" && beacon) {
-    const opened = await beacon.openKnock(m);
-    pendingKnock = opened;
-    $("knockerFp").textContent = opened.fingerprint;
-    $("incomingKnockCard").hidden = false;
-    setStatus("Incoming anonymous knock! Review and accept to hop.", "warn");
-    sysLog("PAIR", `Decrypted incoming sealed knock (fingerprint ${opened.fingerprint}). Awaiting approval.`);
+    pendingKnock = await beacon.openKnock(m);
+    $("knockEmoji").textContent = pendingKnock.fingerprint;
+    showOnly("knockView");
+    setSafety("warn", "Incoming Request");
     return;
   }
 
-  // Intrusion Canary Tripwire
   if (m.type === "intrusion-alert") {
-    $("canaryAlert").hidden = false;
-    setStatus("⚠️ Alert: 3rd party probed this room and was blocked!", "err");
-    sysLog("ALERT", "CANARY TRIPWIRE: A 3rd socket attempted to join this occupied room and was rejected.");
+    triggerDanger("A 3rd person just tried to join your private chat and was blocked.");
     return;
   }
 
-  // Recoverable beacon registration errors (do NOT kill session; re-enable button)
   if (m.type === "error" && ["beacon-cooldown", "beacon-rate-limited", "beacon-unavailable", "bad-beacon"].includes(m.code)) {
-    resetBeaconUI("Not active");
-    const friendly = {
-      "beacon-cooldown": "Wait 30 seconds before creating another Public Knock ID.",
-      "beacon-rate-limited": "Too many Knock IDs created recently. Wait a minute.",
-      "beacon-unavailable": "Relay beacon pool is busy. Try again shortly.",
-      "bad-beacon": "Could not register beacon."
-    }[m.code];
-    setStatus(friendly, "warn");
-    sysLog("ALERT", `Beacon error (${m.code}): ${friendly}`);
+    resetCodeUI();
+    setSafety("warn", m.code === "beacon-cooldown" ? "Wait 30s" : "Relay Busy");
     return;
   }
 
-  // Private Room Handshake & Encrypted Traffic
   if (!session) return;
 
-  if (m.type === "joined") {
-    sysLog("NET", `Room joined (${m.peers}/2 peers present in relay RAM).`);
-    return;
-  }
-
   if (m.type === "peer-joined") {
-    $("waitingText").textContent = "Peer joined! Performing X25519 key exchange…";
-    sysLog("PAIR", "Peer connected! Sending ephemeral X25519 public key.");
-    tx({ type: "signal", payload: session.publicKey });
+    peers = 2;
+    setSafety("safe", "2/2 · Handshaking");
+    send({ type: "signal", payload: session.publicKey });
     return;
   }
 
   if (m.type === "signal") {
-    const { sasWords, sasEmojis } = await session.connect(m.payload);
-    $("waitingCard").hidden = true;
-    $("verify").hidden = false;
-    $("sasEmojis").textContent = sasEmojis;
-    $("sasWords").textContent = sasWords;
-    setPipeline(3);
-    setStatus("Compare verification codes with peer before chatting.", "warn");
-    setLivePill("VERIFY SAS", "warn");
-    sysLog("CRYPTO", `X25519 ECDH complete → HKDF-SHA256 derived directional ratchet keys + SAS (${sasEmojis})`);
-    syncCryptoTelemetry();
+    const { sasEmojis } = await session.connect(m.payload);
+    $("sasEmoji").textContent = sasEmojis;
+    showOnly("verifyView");
+    setSafety("warn", "Confirm Emojis");
+    log("X25519 key exchange complete");
     return;
   }
 
   if (m.type === "ciphertext") {
     const { n, envelope } = await session.decrypt(m);
-    syncCryptoTelemetry();
+    $("sKeys").textContent = String(session.getStats().keysZeroed);
 
-    if (envelope.kind === "chaff") {
-      sysLog("CHAFF", `Received & discarded ${FRAME_BYTES}B dummy cover frame (ratchet #${n})`);
+    if (envelope.kind === "capture-alert") {
+      setSafety("danger", "⚠️ Capture Alert");
+      log("Peer triggered screenshot/copy deterrent");
       return;
     }
-
     if (envelope.kind === "confirm") {
-      theirsConfirmed = true;
-      sysLog("PAIR", "Peer confirmed verification code over encrypted channel.");
-      tryUnlockChat();
+      theirsOk = true;
+      tryStartChat();
       return;
     }
-
     if (envelope.kind === "rekey-init") {
-      const { rekeyCount, replyPub64 } = await session.finishRekey(envelope.pub, true);
-      const reply = await session.encrypt({ kind: "rekey-ack", pub: replyPub64 });
-      tx({ type: "ciphertext", iv: reply.iv, ct: reply.ct });
-      syncCryptoTelemetry();
-      sysLog("CRYPTO", `DH Re-key #${rekeyCount} completed (post-compromise key refresh)`);
+      const { replyPub64 } = await session.finishRekey(envelope.pub, true);
+      const ack = await session.encrypt({ kind: "rekey-ack", pub: replyPub64 });
+      send({ type: "ciphertext", iv: ack.iv, ct: ack.ct });
+      log("Keys rotated automatically");
       return;
     }
-
     if (envelope.kind === "rekey-ack") {
-      const { rekeyCount } = await session.finishRekey(envelope.pub, false);
-      syncCryptoTelemetry();
-      sysLog("CRYPTO", `DH Re-key #${rekeyCount} confirmed by peer (chains refreshed)`);
+      await session.finishRekey(envelope.pub, false);
+      log("Key rotation confirmed");
       return;
     }
-
     if (envelope.kind === "msg") {
-      const ttl = Math.min(5000, Math.max(2000, Number(envelope.ttl) || 4000));
-      sysLog("RX", `Decrypted ${FRAME_BYTES}B frame #${n} (key wiped) → burn timer ${(ttl / 1000).toFixed(1)}s`);
-      appendEphemeralMessage(envelope.text, "them", ttl, n);
-      return;
+      const ttl = Math.min(45_000, Math.max(2000, Number(envelope.ttl) || 4000));
+      addBubble(envelope.text, "them", ttl, n);
     }
+    return;
   }
 
   if (m.type === "burn") {
-    const el = $("log").querySelector(`.msg-item.me[data-n="${Number(m.messageId)}"]`);
-    if (el && el._startBurn) {
-      sysLog("BURN", `Peer confirmed read of msg #${m.messageId} → starting sender burn timer`);
-      el._startBurn();
-    }
+    const el = $("chat").querySelector(`.msg.me[data-n="${Number(m.messageId)}"]`);
+    if (el && el._burn) el._burn();
     return;
   }
 
   if (m.type === "peer-left") {
-    sysLog("NET", "Peer disconnected. Wiping all session keys from RAM.");
-    endSession("Peer left. All keys wiped. Reload to start a new line.");
-    return;
-  }
-
-  if (m.type === "error") {
-    sysLog("ALERT", `Relay error: ${m.code}`);
-    endSession(`Relay error: ${m.code}. Reload to start again.`);
+    teardown();
+    setSafety("warn", "Peer Left · Wiped");
+    showOnly("waitView");
+    $("waitTitle").textContent = "Chat Ended";
+    $("waitSub").textContent = "The other person left. All keys were wiped.";
   }
 }
 
-function tryUnlockChat() {
-  if (!mineConfirmed || !theirsConfirmed) return;
-  $("verify").hidden = true;
-  setComposerReady(true);
-  setStatus("Secure line verified. Messages auto-burn in 2–5 seconds.", "live");
-  sysLog("CRYPTO", "Both peers confirmed. Encrypted burn chat unlocked.");
+function tryStartChat() {
+  if (!mineOk || !theirsOk) return;
+  showOnly("");
+  live = true;
+  $("composer").hidden = false;
+  setSafety("safe", isOnion ? "Tor · 2/2 Safe" : "Safe · 2/2");
+  startWatermark();
+  $("msgInput").focus();
+  log("Encrypted chat unlocked");
 }
 
-async function triggerRekey() {
-  if (!session || !chatLive) return;
-  const pub = await session.startRekey();
-  const { iv, ct } = await session.encrypt({ kind: "rekey-init", pub });
-  tx({ type: "ciphertext", iv, ct });
-  realMsgSinceRekey = 0;
-  sysLog("CRYPTO", "Initiated in-session X25519 DH Re-key for post-compromise security");
-}
-
-function endSession(msg) {
-  stopLoops();
-  setComposerReady(false);
+function teardown() {
+  live = false;
+  $("composer").hidden = true;
+  clearInterval(pingTimer);
+  clearInterval(wmTimer);
+  $("watermark").hidden = true;
   session?.burn();
   session = null;
-  resetBeaconUI("Closed");
-  currentRoomId = null;
+  roomId = null;
+  peers = 0;
+  resetCodeUI();
   try { ws?.close(); } catch {}
   ws = null;
-  setStatus(msg, "err");
-  setLivePill("WIPED", "");
 }
 
-// --- UI Event Handlers ---
-document.querySelectorAll(".tab").forEach(btn => {
+function burnAll() {
+  teardown();
+  history.replaceState(null, "", "/");
+  document.body.replaceChildren("🔥 Burned. Close this tab.");
+}
+
+function captureAlert(reason) {
+  showCurtain("Capture Blocked", `${reason}. Screen hidden.`, true);
+  setSafety("warn", "Capture Blocked");
+  if (session && live) {
+    queue = queue.then(async () => {
+      const { iv, ct } = await session.encrypt({ kind: "capture-alert", reason });
+      send({ type: "ciphertext", iv, ct });
+    }).catch(() => {});
+  }
+}
+
+// --- Copy / Paste / Screenshot Deterrents ---
+["copy", "cut", "paste", "contextmenu", "dragstart"].forEach(ev => {
+  document.addEventListener(ev, e => {
+    if (e.target?.id === "joinInput") return;
+    e.preventDefault();
+  });
+});
+
+document.addEventListener("keydown", e => {
+  const k = e.key?.toLowerCase();
+  const mod = e.ctrlKey || e.metaKey;
+  if (
+    e.key === "PrintScreen" || e.key === "F12" ||
+    (e.metaKey && e.shiftKey && ["3", "4", "5", "s"].includes(k)) ||
+    (e.ctrlKey && e.shiftKey && ["i", "j", "c", "s"].includes(k)) ||
+    (mod && ["p", "s", "u"].includes(k))
+  ) {
+    e.preventDefault();
+    captureAlert("Screenshot shortcut detected");
+    return;
+  }
+  if (live && mod && ["c", "v", "x", "a"].includes(k)) e.preventDefault();
+});
+
+addEventListener("blur", () => { if (live) showCurtain("Screen Hidden", "Return to this window to read.", false); });
+addEventListener("focus", () => { if ($("resumeBtn").hidden) $("curtain").hidden = true; flushUnread(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && live) showCurtain("Screen Hidden", "Return to this tab to read.", false);
+  else if (!document.hidden) { if ($("resumeBtn").hidden) $("curtain").hidden = true; flushUnread(); }
+});
+$("resumeBtn").onclick = () => {
+  $("curtain").hidden = true;
+  if (live) setSafety("safe", isOnion ? "Tor · 2/2 Safe" : "Safe · 2/2");
+};
+
+// --- UI Actions ---
+$("createBtn").onclick = async () => {
+  $("createBtn").disabled = true;
+  try {
+    beacon = await createBeaconIdentity();
+    await connectWs();
+    send({ type: "beacon-register", knockId: beacon.knockId, pubKey: beacon.pubKey });
+  } catch {
+    resetCodeUI();
+    setSafety("warn", "Offline");
+  }
+};
+
+$("copyBtn").onclick = () => {
+  navigator.clipboard.writeText($("myCode").textContent.trim());
+  $("copyBtn").textContent = "Copied";
+  setTimeout(() => ($("copyBtn").textContent = "Copy"), 1500);
+};
+
+$("cancelCodeBtn").onclick = () => {
+  send({ type: "beacon-close" });
+  resetCodeUI();
+};
+
+$("joinInput").oninput = e => {
+  let v = e.target.value.toUpperCase().replace(/[^A-Z2-9]/g, "").slice(0, 8);
+  if (v.length > 4) v = v.slice(0, 4) + "-" + v.slice(4);
+  e.target.value = v;
+};
+
+$("joinBtn").onclick = async () => {
+  const code = $("joinInput").value.trim().toUpperCase();
+  if (!/^[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(code)) {
+    setSafety("warn", "Invalid Code");
+    return;
+  }
+  await connectWs();
+  send({ type: "beacon-lookup", knockId: code });
+};
+
+$("acceptBtn").onclick = async () => {
+  if (!pendingKnock) return;
+  const { roomId: id, secret } = pendingKnock;
+  pendingKnock = null;
+  await joinRoom(id, secret, "Opening private line…");
+};
+
+$("declineBtn").onclick = () => {
+  pendingKnock = null;
+  showOnly("homeView");
+  setSafety("safe", isOnion ? "Tor · Safe" : "Relay · Safe");
+};
+
+$("unlockBtn").onclick = () => {
+  $("unlockBtn").disabled = true;
+  queue = queue.then(async () => {
+    const { iv, ct } = await session.encrypt({ kind: "confirm" });
+    send({ type: "ciphertext", iv, ct });
+    mineOk = true;
+    $("unlockBtn").textContent = "Waiting for peer…";
+    tryStartChat();
+  }).catch(burnAll);
+};
+
+$("mitmBtn").onclick = () => {
+  triggerDanger("Emojis do not match! Possible Man-in-the-Middle attack. Burn everything now.");
+};
+
+document.querySelectorAll(".t-pill").forEach(btn => {
   btn.onclick = () => {
-    document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+    document.querySelectorAll(".t-pill").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
-    const mode = btn.dataset.mode;
-    ["deaddrop", "knock", "phrase"].forEach(m => {
-      $(`panel-${m}`).hidden = m !== mode;
-    });
+    ttlMode = btn.dataset.ttl === "auto" ? "auto" : Number(btn.dataset.ttl);
   };
 });
 
-// Pre-fill a fresh Dead-Drop Code on load
-$("ddCode").value = generateDeadDropCode();
-
-$("genCodeBtn").onclick = () => {
-  $("ddCode").value = generateDeadDropCode();
-  sysLog("PAIR", "Generated fresh single-use Dead-Drop Code locally.");
-};
-
-$("copyCodeBtn").onclick = () => {
-  navigator.clipboard.writeText($("ddCode").value.trim());
-  sysLog("PAIR", "Copied Dead-Drop Code to clipboard (no URL or host leaked).");
-};
-
-$("startDeadDropBtn").onclick = async () => {
-  const code = $("ddCode").value.trim();
-  const pass = $("ddPass").value.trim();
-  if (!code) return setStatus("Enter or generate a Dead-Drop Code first.", "warn");
-  if (pass.length < 6) {
-    return setStatus("Enter a shared passphrase (at least 6 characters) to prevent offline roomId guessing.", "warn");
-  }
-  $("ddPass").value = "";
-  setStatus("Stretching code + passphrase via PBKDF2-SHA256 (300k rounds)…", "warn");
-  sysLog("CRYPTO", "Deriving PBKDF2-hardened Room ID + secret locally (300,000 rounds)...");
-  const { roomId, secret } = await deriveRendezvous(code, pass);
-  await enterPrivateRoom(roomId, secret, "Dead-Drop Code");
-};
-
-$("openBeaconBtn").onclick = async () => {
-  $("openBeaconBtn").disabled = true;
-  try {
-    sysLog("CRYPTO", "Generating ephemeral X25519 Public Beacon identity...");
-    beacon = await createBeaconIdentity();
-    await ensureSocket();
-    tx({ type: "beacon-register", knockId: beacon.knockId, pubKey: beacon.pubKey });
-  } catch (err) {
-    resetBeaconUI("Not active");
-    setStatus("Could not connect to relay for Public Knock ID.", "err");
-  }
-};
-
-$("copyKnockBtn").onclick = () => {
-  navigator.clipboard.writeText($("myKnockId").textContent.trim());
-  sysLog("PAIR", "Copied Public Knock ID (contains zero secrets; safe to post publicly).");
-};
-
-$("closeBeaconBtn").onclick = () => {
-  tx({ type: "beacon-close" });
-  resetBeaconUI("Closed");
-  sysLog("PAIR", "Requested relay to close Public Knock ID.");
-};
-
-$("sendKnockBtn").onclick = async () => {
-  const target = $("targetKnockInput").value.trim().toUpperCase();
-  if (!/^[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(target)) {
-    return setStatus("Knock ID must look like K7X2-9M4P.", "warn");
-  }
-  await ensureSocket();
-  sysLog("PAIR", `Looking up public key for Knock ID ${target} on relay...`);
-  tx({ type: "beacon-lookup", knockId: target });
-};
-
-$("acceptKnockBtn").onclick = async () => {
-  if (!pendingKnock) return;
-  const { roomId, secret, fingerprint } = pendingKnock;
-  pendingKnock = null;
-  sysLog("PAIR", `Accepted knock (${fingerprint}). Closing public beacon & hopping to private room.`);
-  await enterPrivateRoom(roomId, secret, `Accepted Knock (${fingerprint})`);
-};
-
-$("rejectKnockBtn").onclick = () => {
-  pendingKnock = null;
-  $("incomingKnockCard").hidden = true;
-  sysLog("PAIR", "Rejected incoming knock. Public Knock ID remains active.");
-};
-
-// Live 6-word floor indicator for Mutual Blind Phrase
-$("blindPhrase").oninput = () => {
-  const words = $("blindPhrase").value.trim().split(/\s+/).filter(Boolean).length;
-  $("phraseCounter").textContent = `${words} / 6 words minimum`;
-  $("phraseCounter").style.color = words >= 6 ? "var(--good)" : "var(--muted)";
-};
-
-$("startPhraseBtn").onclick = async () => {
-  const phrase = $("blindPhrase").value.trim();
-  const wordCount = phrase.split(/\s+/).filter(Boolean).length;
-  if (wordCount < 6) {
-    return setStatus(`Use at least 6 random words (currently ${wordCount}) to resist offline guessing.`, "warn");
-  }
-  $("blindPhrase").value = "";
-  $("phraseCounter").textContent = "0 / 6 words minimum";
-  setStatus("Deriving PBKDF2-hardened blind rendezvous locally (300k rounds)…", "warn");
-  sysLog("CRYPTO", "Stretching 6+ word Mutual Phrase via PBKDF2-SHA256 (300k rounds)...");
-  const { roomId, secret } = await deriveRendezvous(phrase, "");
-  await enterPrivateRoom(roomId, secret, "Mutual Blind Phrase");
-};
-
-$("matchBtn").onclick = () => {
-  $("matchBtn").disabled = true;
-  queue = queue.then(async () => {
-    if (!session) return;
-    const { iv, ct } = await session.encrypt({ kind: "confirm" });
-    tx({ type: "ciphertext", iv, ct });
-    mineConfirmed = true;
-    syncCryptoTelemetry();
-    setStatus("Confirmed! Waiting for peer to confirm…", "warn");
-    sysLog("PAIR", "Sent encrypted SAS confirmation to peer.");
-    tryUnlockChat();
-  }).catch(() => endSession("Confirmation failed. Line closed."));
-};
-
 $("composer").onsubmit = e => {
   e.preventDefault();
-  const text = $("text").value.trim();
-  const ttlMs = Number($("ttlSelect").value) || 4000;
-  if (!text || !session || !chatLive) return;
-  $("text").value = "";
-
+  const text = $("msgInput").value.trim();
+  if (!text || !session || !live) return;
+  $("msgInput").value = "";
+  const ttlMs = computeTtl(text);
   queue = queue.then(async () => {
-    const { n, iv, ct, keyZeroed } = await session.encrypt({ kind: "msg", text, ttl: ttlMs });
-    tx({ type: "ciphertext", iv, ct });
-    syncCryptoTelemetry();
-    sysLog("TX", `Padded to ${FRAME_BYTES}B → AES-256-GCM encrypted #${n} (keyZeroed=${keyZeroed}) • burn=${ttlMs / 1000}s`);
-    const { li, startCountdown } = appendEphemeralMessage(text, "me", ttlMs, n);
-    li._startBurn = startCountdown;
-
-    if (++realMsgSinceRekey >= 10) {
-      await triggerRekey();
+    const { n, iv, ct } = await session.encrypt({ kind: "msg", text, ttl: ttlMs });
+    send({ type: "ciphertext", iv, ct });
+    const { li, startBurn } = addBubble(text, "me", ttlMs, n);
+    li._burn = startBurn;
+    if (++realSent >= 10) {
+      realSent = 0;
+      const pub = await session.startRekey();
+      const rk = await session.encrypt({ kind: "rekey-init", pub });
+      send({ type: "ciphertext", iv: rk.iv, ct: rk.ct });
     }
-  }).catch(() => endSession("Send failed. Keys wiped."));
+  }).catch(burnAll);
 };
 
-$("rekeyBtn").onclick = () => {
-  queue = queue.then(() => triggerRekey()).catch(() => {});
-};
+$("safetyPill").onclick = () => ($("statusSheet").hidden = false);
+$("closeSheetBtn").onclick = () => ($("statusSheet").hidden = true);
+$("statusSheet").onclick = e => { if (e.target === $("statusSheet")) $("statusSheet").hidden = true; };
 
-$("chaffToggle").onchange = () => {
-  if ($("chaffToggle").checked) {
-    sysLog("CHAFF", "Cover traffic enabled (3KB dummy frames every 10–22s, ~1.5 MB/hr).");
-    scheduleChaff();
-  } else {
-    clearTimeout(chaffTimer);
-    sysLog("CHAFF", "Cover traffic paused.");
-  }
-};
-
-$("toggleInspector").onclick = () => {
-  const panel = $("inspector");
-  const collapsed = panel.classList.toggle("collapsed");
-  $("toggleInspector").setAttribute("aria-expanded", String(!collapsed));
-};
-
-$("clearFeedBtn").onclick = () => {
-  $("sysFeed").replaceChildren();
-};
-
-$("burn").onclick = () => {
-  endSession("Burned.");
-  history.replaceState(null, "", "/");
-  document.body.replaceChildren("🔥 All keys, memory, and messages burned. Close this tab.");
-};
-
-addEventListener("pagehide", () => {
-  endSession("Closed.");
-  document.body.replaceChildren("Closed. Keys destroyed.");
-});
-
-addEventListener("blur", () => document.body.classList.add("away"));
-addEventListener("focus", () => {
-  document.body.classList.remove("away");
-  flushFocusedReads();
-});
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) flushFocusedReads();
-});
-
-// Initial telemetry boot log
-sysLog("CRYPTO", "WebCrypto ready (X25519 + PBKDF2-300k + HKDF + AES-256-GCM). Zero storage mode active.");
-sysLog("NET", `WebRTC disabled (no IP leak). Relay target: ${wsUrl}`);
+$("burnBtn").onclick = burnAll;
+$("dangerBurnBtn").onclick = burnAll;
+$("dangerDismissBtn").onclick = () => ($("danger").hidden = true);
+addEventListener("pagehide", teardown);
