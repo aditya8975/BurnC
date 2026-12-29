@@ -1,0 +1,17 @@
+{
+  "name": "anon-burn-chat-v2",
+  "version": "2.1.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "dev": "BIND_HOST=127.0.0.1 CHAT_PORT=8080 node server.js",
+    "test": "node scripts/smoke-test.js"
+  },
+  "dependencies": {
+    "ws": "8.18.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
